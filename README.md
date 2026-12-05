@@ -93,3 +93,7 @@ The output looks like `Device 98:B6:ED:XX:XX:XX EvoFox One X-XXXXXX`. The script
 - [ ] Decode the turbo settings and turn turbo off
 
 See `CLAUDE.md` for the protocol details.
+
+## License
+
+MIT. See `LICENSE`. Not affiliated with EvoFox or the KeyLinker app's developers.
