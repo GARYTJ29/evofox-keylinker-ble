@@ -1,0 +1,24 @@
+# APK and decompiled third-party sources
+keylinker/
+*.apk
+*.xapk
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local config with the controller's BLE address
+.env
+
+# Settings dumps and reports (they include the controller's BLE address)
+states/
+
+# Personal notes
+issue.txt
+
+# Macro presets (local)
+macros/
+
+# Reference clone of github.com/AmjadAAYD/x20ctl (local only)
+x20ctl/
