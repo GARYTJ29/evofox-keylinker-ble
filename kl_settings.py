@@ -150,6 +150,109 @@ CURVE_PRESETS = {
 }
 
 
+# --- Response model for the live views -----------------------------------------------------
+# A guess at what the firmware does, used only for drawing: below the deadzone the output is 0,
+# past the outer range it is full, and in between the input is spread over 0..255 and sent
+# through the curve, drawn as straight lines (0,0) → P1 → P2 → (255,255) like the app draws it.
+# Nobody has measured how the firmware joins the points (x20ctl docs, section 5), or whether the
+# stick deadzone is radial; this treats it as radial (on the stick's distance from centre).
+
+# --- Live input reports over BLE (the app's Button Test screen) ----------------------------
+# ButtonTestActivity.onResume → b1.P() → e.g0(): opcode 27 [02 df ab] starts them; onPause →
+# e.O(): opcode 28 [02 df ab] stops them. They arrive as opcode 31 (0x1F) notifications
+# (b1, `i6 == 31` → b1.l): records from decoded[5:-1], each [state, key, ...]:
+#   sticks 0x12/0x13: [state, key, corrX, corrY, origX, origY] (6 bytes in the new protocol,
+#     names from w1.u.K "originalX"/"correctedX"; 0..255, 128 = centre, larger y = down)
+#   triggers 7/8:     [state, key, a, b] (ButtonTest draws a, the CK trigger screen draws b;
+#     a = processed, b = raw, by analogy with the sticks: still to confirm on hardware)
+#   other keys:       [state, key], state 1 = pressed
+# A report of 20+ bytes with decoded[6] == 92 is motion-sensor data (b1.m), skipped here.
+# While a screen is open the app also sends a heartbeat, opcode 29, every 750 ms (b1.g → e.c0(b1.d0)).
+# ButtonTest sets d0 = 2, payload 05 df ab 00 06 05; other screens use d0 = 7 (… 00 02 0c). The last
+# two bytes look like a speed setting (the app swaps them for some vivo/OPPO/Xiaomi phones).
+OP_STREAM_START, OP_STREAM_STOP, OP_INPUT_REPORT, OP_HEARTBEAT = 0x1B, 0x1C, 0x1F, 0x1D
+STREAM_PAYLOAD = [0x02, 0xDF, 0xAB]
+# The heartbeat forms the app sends (e.c0(d0)), by the screen that sets d0. None = send nothing.
+# The first is the default: on hardware (2026-12-06) Settings screens gave the smoothest reports.
+HEARTBEATS: dict[str, list[int] | None] = {
+    "Settings screens (00 02 0c)": [0x05, 0xDF, 0xAB, 0x00, 0x02, 0x0C],  # d0 = 7, HostActivity (smoothest)
+    "Connect (00 0a 02)": [0x05, 0xDF, 0xAB, 0x00, 0x0A, 0x02],           # d0 = 4, ConnectionActivity
+    "Button Test (00 06 05)": [0x05, 0xDF, 0xAB, 0x00, 0x06, 0x05],      # d0 = 2, ButtonTestActivity
+    "Plain (02 df ab)": [0x02, 0xDF, 0xAB],                               # d0 = 0, default
+    "None": None,
+}
+HEARTBEAT_EVERY = 0.75
+
+
+def parse_input_report(dec: list[int]) -> dict[int, dict]:
+    """Stick/trigger records of one decoded 0x1F packet: {key: {"fw": ..., "raw": ...}}."""
+    if len(dec) >= 20 and dec[6] == 92:
+        return {}
+    r, out, i = dec[5:-1], {}, 0
+    while i + 1 < len(r):
+        key = r[i + 1]
+        if key in (0x12, 0x13):
+            if i + 6 > len(r):
+                break
+            out[key] = {"fw": (r[i + 2], r[i + 3]), "raw": (r[i + 4], r[i + 5])}
+            i += 6
+        elif key in (7, 8):
+            if i + 4 > len(r):
+                break
+            out[key] = {"fw": r[i + 2], "raw": r[i + 3]}
+            i += 4
+        else:
+            i += 2
+    return out
+
+
+def stick_xy(v: tuple[int, int]) -> tuple[float, float]:
+    """Report stick bytes as -1..1 with y up."""
+    return max(-1.0, min(1.0, (v[0] - 128) / 127)), max(-1.0, min(1.0, (128 - v[1]) / 127))
+
+
+def _curve_pts(curve: list[int]) -> list[tuple[int, int]]:
+    return [(0, 0), (curve[0], curve[1]), (curve[2], curve[3]), (255, 255)]
+
+
+def curve_y(curve: list[int], x: float) -> float:
+    """Curve output 0..255 for input x 0..255."""
+    pts = _curve_pts(curve)
+    for (xa, ya), (xb, yb) in zip(pts, pts[1:]):
+        if x <= xb:
+            return float(yb) if xb == xa else ya + (yb - ya) * (x - xa) / (xb - xa)
+    return 255.0
+
+
+def curve_x(curve: list[int], y: float) -> float:
+    """Input 0..255 that gives output y (first match, for curves that aren't strictly rising)."""
+    pts = _curve_pts(curve)
+    for (xa, ya), (xb, yb) in zip(pts, pts[1:]):
+        if min(ya, yb) <= y <= max(ya, yb):
+            return float(xa) if yb == ya else xa + (xb - xa) * (y - ya) / (yb - ya)
+    return 255.0
+
+
+def shape(v: float, lo: float, hi: float, curve: list[int]) -> float:
+    """Output 0..1 for physical input v 0..1, with deadzone lo and outer range hi as 0..1."""
+    if v <= lo:
+        return 0.0
+    if v >= hi or hi <= lo:
+        return 1.0
+    return curve_y(curve, (v - lo) / (hi - lo) * 255) / 255
+
+
+def unshape(out: float, lo: float, hi: float, curve: list[int], eps: float = 0.005) -> tuple[float, str]:
+    """Estimate the physical input from an output, inverting shape().
+    Returns (v, how): how is "=" for an estimate, "<=" inside the deadzone (v is then lo, an
+    upper bound) and ">=" at full output (v is then hi, a lower bound)."""
+    if out <= eps:
+        return lo, "<="
+    if out >= 1 - eps:
+        return hi, ">="
+    return lo + curve_x(curve, out * 255) / 255 * (hi - lo), "="
+
+
 # --- Motor and Other (0xB3 / 0x33) ---------------------------------------------------------
 
 MOTOR_LEVELS = [0, 51, 102, 153, 204, 255]  # w1.n0: level 0..5 upper bounds

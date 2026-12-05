@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import datetime
 
 from bleak import BleakClient, BleakScanner
@@ -30,6 +31,13 @@ class Device:
         self.inbox: asyncio.Queue = asyncio.Queue()
         self.seq = kl.Sequencer()
         self.hdr = kl.MultiHeader()  # one per connection, like the app's util.e singleton
+        self.live: dict[int, dict] = {}   # latest 0x1F record per stick/trigger key (see stream())
+        self.live_time = 0.0               # time.monotonic() of the last report
+        self.streaming = False
+        self.notes_left = 0                # unsolicited notifications still to log (stream diagnostics)
+        self.reports_seen = 0
+        self.heartbeat = next(iter(ks.HEARTBEATS))  # key of ks.HEARTBEATS, may change while streaming
+        self.csv = None                             # recording of every report while streaming
 
     @property
     def connected(self) -> bool:
@@ -42,17 +50,121 @@ class Device:
         self.client = BleakClient(self.address, timeout=20.0)
         await self.client.connect()
         self.inbox = asyncio.Queue()
-        await self.client.start_notify(kl.CHAR_NOTIFY, lambda _c, d: self.inbox.put_nowait(bytes(d)))
+        self.streaming = False
+        await self.client.start_notify(kl.CHAR_NOTIFY, self._notify)
         await asyncio.sleep(0.5)
         self._drain()
         self.log("Connected.")
 
+    def _notify(self, _char, data) -> None:
+        """Live input reports (0x1F) update self.live; everything else goes to the reply queue."""
+        raw = bytes(data)
+        try:
+            dec = kl.decode(raw)
+        except Exception:
+            dec = b""
+        if len(dec) > 5 and dec[0] == ks.OP_INPUT_REPORT and kl.check(dec):
+            self.reports_seen += 1
+            if self.reports_seen <= 3:
+                self.log(f"  report {dec.hex(' ')}")
+            recs = ks.parse_input_report(list(dec))
+            if self.csv:
+                t = f"{time.monotonic() - self.csv_t0:.4f}"
+                for k, r in recs.items():
+                    fw = r["fw"] if isinstance(r["fw"], tuple) else (r["fw"], "")
+                    raw = r["raw"] if isinstance(r["raw"], tuple) else (r["raw"], "")
+                    self.csv.write(f"{t},{k:#04x},{fw[0]},{fw[1]},{raw[0]},{raw[1]},{self.heartbeat},{dec.hex(' ')}\n")
+            if recs:
+                self.live.update(recs)
+                self.live_time = time.monotonic()
+            return
+        if self.streaming and self.notes_left > 0:
+            self.notes_left -= 1
+            ok = "crc ok" if dec and kl.check(dec) else "bad crc/undecodable"
+            self.log(f"  notify {raw.hex(' ')} -> {dec.hex(' ') if dec else '?'} ({ok})")
+        self.inbox.put_nowait(raw)
+
+    def stream_packet(self, on: bool) -> bytes:
+        op = ks.OP_STREAM_START if on else ks.OP_STREAM_STOP
+        return kl.build(op, ks.STREAM_PAYLOAD, self.seq.next())
+
+    async def stream(self, on: bool, packet: bytes | None = None) -> bytes | None:
+        """Start/stop the live input reports, as the app's Button Test screen does. Not a settings write."""
+        pk = packet or self.stream_packet(on)
+        self.log(f"  send {pk.hex(' ')}  (live input {'on' if on else 'off'})")
+        if on:
+            self.reports_seen, self.notes_left = 0, 20
+            if not self.csv:
+                STATES_DIR.mkdir(exist_ok=True)
+                path = STATES_DIR / f"live_{datetime.now():%Y%m%d_%H%M%S}.csv"
+                self.csv = open(path, "w", buffering=1)
+                self.csv_t0 = time.monotonic()
+                self.csv.write("t,key,fw_x,fw_y,raw_x,raw_y,heartbeat,packet\n")
+                self.log(f"  recording reports to {path}")
+        else:
+            self.streaming = False  # stops the heartbeat
+            if self.csv:
+                self.csv.close()
+                self.csv = None
+        dec = await self.xfer(pk)
+        self.log(f"  ack  {dec.hex(' ')}" if dec else "  (no ack)")
+        if on and not self.streaming:
+            self.streaming = True
+            asyncio.get_running_loop().create_task(self._heartbeat())
+        if not on:
+            self.live.clear()
+            self.log(f"  live input off; {self.reports_seen} input reports received")
+        return dec
+
+    def heartbeat_packet(self) -> bytes | None:
+        pl = ks.HEARTBEATS.get(self.heartbeat)
+        return kl.build(ks.OP_HEARTBEAT, pl, self.seq.next()) if pl else None
+
+    async def _heartbeat(self) -> None:
+        """The app's 750 ms keep-alive, for as long as the stream is on. Also logs the report rate."""
+        n, logged, last_kind = 0, 0, None
+        loop = asyncio.get_running_loop()
+        t_rate, n_rate = loop.time(), self.reports_seen
+        while True:
+            await asyncio.sleep(ks.HEARTBEAT_EVERY)
+            if not (self.streaming and self.connected):
+                return
+            n += 1
+            if loop.time() - t_rate >= 3:
+                rate = (self.reports_seen - n_rate) / (loop.time() - t_rate)
+                self.log(f"  live input: {rate:.0f} reports/s  (heartbeat: {self.heartbeat})")
+                t_rate, n_rate = loop.time(), self.reports_seen
+            if n == 8 and not self.reports_seen:
+                self.log("  still no input reports after 6 s")
+            pk = self.heartbeat_packet()
+            if self.heartbeat != last_kind:
+                last_kind, logged = self.heartbeat, 0
+            if pk is None:
+                continue
+            logged += 1
+            if logged <= 1:
+                self.log(f"  send {pk.hex(' ')}  (heartbeat {self.heartbeat}, every {ks.HEARTBEAT_EVERY * 1000:.0f} ms)")
+            try:
+                await self.client.write_gatt_char(kl.CHAR_WRITE, kl.encode(pk), response=True)
+            except Exception as e:
+                self.log(f"  heartbeat failed: {type(e).__name__}: {e}")
+                return
+
     async def disconnect(self) -> None:
         if self.client is not None:
+            if self.streaming and self.connected:
+                try:
+                    await self.stream(False)
+                except Exception:
+                    pass
             try:
                 await self.client.disconnect()
             finally:
                 self.client = None
+                self.streaming = False
+                if self.csv:
+                    self.csv.close()
+                    self.csv = None
             self.log("Disconnected.")
 
     def _drain(self) -> None:

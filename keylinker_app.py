@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import queue
 import threading
 import tkinter as tk
+from dataclasses import dataclass
 from tkinter import filedialog, messagebox, ttk
 
+import gamepad
 import keylinker_proto as kl
 import kl_settings as ks
 from config import env_address
@@ -79,6 +82,20 @@ class Tab(ttk.Frame):
         self.app.confirm_and_send(self.title, pks)
 
 
+class LiveTab(Tab):
+    """A tab with stick/trigger frames and a live gamepad view."""
+    note = ""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.applied: list[Shape | None] = [None, None]
+        bar = PadBar(self, app)
+        bar.pack(fill="x", padx=10, pady=(8, 0), before=self.body)
+        ttk.Label(self, text=self.note, foreground="gray", wraplength=980, justify="left").pack(
+            fill="x", padx=10, before=self.body)
+        app.pad.bars.append(bar)
+
+
 class ChangeKeyTab(Tab):
     title = "Change Key"
 
@@ -124,6 +141,7 @@ class CurveCanvas(tk.Canvas):
         super().__init__(parent, width=full, height=full, bg="#1e2430", highlightthickness=0)
         self.vars = vars_
         self.drag: int | None = None
+        self.marker: tuple[float, float] | None = None  # live input on the curve, 0..255 each
         for v in vars_:
             v.trace_add("write", lambda *_: self.redraw())
         self.bind("<ButtonPress-1>", self.press)
@@ -168,6 +186,23 @@ class CurveCanvas(tk.Canvas):
             r = 6 if self.drag != i else 8
             self.create_oval(x - r, y - r, x + r, y + r, fill="white", outline="#19c2b0", width=2)
             self.create_oval(x - 2, y - 2, x + 2, y + 2, fill="#19c2b0", outline="")
+        self.draw_marker()
+
+    def set_marker(self, pt: tuple[float, float] | None) -> None:
+        if pt != self.marker:
+            self.marker = pt
+            self.draw_marker()
+
+    def draw_marker(self):
+        self.delete("marker")
+        if self.marker is None:
+            return
+        x, y = self.to_px(*self.marker)
+        x0, y0 = self.to_px(0, 0)
+        kw = {"fill": LIVE_NEW, "dash": (2, 2), "tags": "marker"}
+        self.create_line(x, y0, x, y, **kw)
+        self.create_line(x0, y, x, y, **kw)
+        self.create_oval(x - 4, y - 4, x + 4, y + 4, fill=LIVE_NEW, outline="", tags="marker")
 
     def press(self, e):
         pts = self.points()
@@ -191,10 +226,234 @@ class CurveCanvas(tk.Canvas):
         self.vars[self.drag * 2 + 1].set(y)
 
 
-class StickFrame(ttk.LabelFrame):
-    """Shared widgets for one stick or trigger: range, curve."""
+# --- live gamepad view ---------------------------------------------------------------------
+# Three sources: the controller's own reports over BLE (exact raw position plus the controller's
+# processed value, while "BLE input" is on), XInput (what Windows receives), and the settings on
+# screen. Without BLE the raw position is estimated by inverting the applied settings.
+LIVE_BG, LIVE_GRID, LIVE_TEXT = "#1e2430", "#2f3848", "#8a94a6"
+LIVE_OUT, LIVE_RAW, LIVE_NEW, LIVE_DEAD, LIVE_CTRL = "#19c2b0", "#c8d0dc", "#f5a524", "#5a2a33", "#a78bfa"
+Shape = tuple[float, float, list[int]]  # deadzone 0..1, outer range 0..1, curve x1 y1 x2 y2
 
-    def __init__(self, parent, title, lo_label, hi_label, maxval):
+
+@dataclass
+class Live:
+    """One stick or trigger as magnitudes 0..1."""
+    raw: float          # physical position: measured over BLE, or estimated
+    how: str            # "ble" measured; "=" estimate; "<=" inside the deadzone; ">=" at full output
+    ctrl: float | None  # controller's processed value (BLE)
+    win: float | None   # what Windows gets (XInput)
+    new: float | None   # settings on screen run on raw: what Apply would give
+    marker: tuple[float, float] | None  # where raw lands on the curve on screen
+
+
+def live_calc(win: float | None, ctrl: float | None, raw: float | None,
+              applied: Shape | None, ui: Shape | None) -> Live | None:
+    base = applied or ui
+    if raw is not None:
+        how = "ble"
+    else:
+        out = ctrl if ctrl is not None else win
+        if out is None:
+            return None
+        raw, how = ks.unshape(out, *base) if base else (out, "=")
+    new = ks.shape(raw, *ui) if ui and (how == "ble" or ui != applied) else None
+    marker = None
+    if ui:
+        lo, hi, c = ui
+        t = max(0.0, min(1.0, (raw - lo) / (hi - lo))) * 255
+        marker = (t, ks.curve_y(c, t))
+    return Live(raw, how, ctrl, win, new, marker)
+
+
+def fmt_pct(v: float | None) -> str:
+    return "–" if v is None else f"{v * 100:.0f}%"
+
+
+def fmt_raw(lv: Live) -> str:
+    return {"ble": "", "<=": "≤", ">=": "≥"}.get(lv.how, "≈") + f"{lv.raw * 100:.0f}%"
+
+
+class LiveStick(tk.Canvas):
+    """Stick position: hollow ring = physical stick (BLE, or estimated), violet = controller output
+    (BLE), teal = what Windows gets, orange = what the settings on screen would send.
+    Red disc = deadzone, dashed ring = outer range."""
+    W, H = 170, 228
+
+    def __init__(self, parent):
+        super().__init__(parent, width=self.W, height=self.H, bg=LIVE_BG, highlightthickness=0)
+        self.cx, self.cy, self.r = self.W / 2, 14 + 71, 71
+
+    def dot(self, xy, rad, **kw):
+        px, py = self.cx + xy[0] * self.r, self.cy - xy[1] * self.r
+        self.create_oval(px - rad, py - rad, px + rad, py + rad, **kw)
+
+    def show(self, win_xy, raw_xy, ctrl_xy, lv: Live | None, zone: Shape | None):
+        self.delete("all")
+        cx, cy, r = self.cx, self.cy, self.r
+        self.create_text(cx, 7, text="live stick", fill=LIVE_TEXT, font=("Segoe UI", 7))
+        self.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#4a5568")
+        if zone:
+            lo, hi, _ = zone
+            in_dead = lv is not None and lv.raw <= lo and lv.how in ("ble", "<=")
+            self.create_oval(cx - lo * r, cy - lo * r, cx + lo * r, cy + lo * r,
+                             fill="#8a3442" if in_dead else LIVE_DEAD, outline="")
+            self.create_oval(cx - hi * r, cy - hi * r, cx + hi * r, cy + hi * r, outline="#6b7a90", dash=(3, 3))
+        self.create_line(cx - r, cy, cx + r, cy, fill=LIVE_GRID)
+        self.create_line(cx, cy - r, cx, cy + r, fill=LIVE_GRID)
+        ty = cy + r + 14
+        if lv is None:
+            self.create_text(cx, ty + 14, text="no input", fill=LIVE_TEXT, font=("Segoe UI", 8))
+            return
+        # direction for the magnitudes: the measured stick if there is one, else what we received
+        d = raw_xy or ctrl_xy or win_xy or (0.0, 0.0)
+        m = math.hypot(*d)
+        u = (d[0] / m, d[1] / m) if m > 1e-3 else None
+        if raw_xy:
+            self.dot(raw_xy, 6, outline=LIVE_RAW, width=2)
+        elif u and lv.how != "<=":
+            self.dot((u[0] * lv.raw, u[1] * lv.raw), 6, outline=LIVE_RAW, width=2, dash=(2, 2))
+        if lv.new is not None and u:
+            self.dot((u[0] * lv.new, u[1] * lv.new), 4, fill=LIVE_NEW, outline="")
+        if ctrl_xy:
+            self.dot(ctrl_xy, 4, fill=LIVE_CTRL, outline="")
+        if win_xy:
+            self.dot(win_xy, 3, fill=LIVE_OUT, outline="")
+        f = ("Consolas", 8)
+        src = "BLE" if lv.how == "ble" else "est."
+        self.create_text(cx, ty, text=f"raw {fmt_raw(lv)} ({src})", fill=LIVE_RAW, font=f)
+        self.create_text(cx - 4, ty + 13, text=f"ctrl {fmt_pct(lv.ctrl)}", fill=LIVE_CTRL, font=f, anchor="e")
+        self.create_text(cx + 4, ty + 13, text=f"win {fmt_pct(lv.win)}", fill=LIVE_OUT, font=f, anchor="w")
+        if lv.new is not None:
+            self.create_text(cx, ty + 26, text=f"edits {fmt_pct(lv.new)}", fill=LIVE_NEW, font=f)
+
+
+class LiveTrigger(tk.Canvas):
+    """Bars: physical pull (BLE, or estimated) with start/end marks, the controller's output (BLE),
+    what Windows gets (XInput), and what the settings on screen would send."""
+    W, H = 170, 228
+
+    def __init__(self, parent):
+        super().__init__(parent, width=self.W, height=self.H, bg=LIVE_BG, highlightthickness=0)
+
+    def show(self, lv: Live | None, zone: Shape | None):
+        self.delete("all")
+        top, bot = 22, self.H - 34
+        h = bot - top
+        self.create_text(self.W / 2, 7, text="live trigger", fill=LIVE_TEXT, font=("Segoe UI", 7))
+        bars = [("raw", LIVE_RAW, lv.raw if lv else None), ("ctrl", LIVE_CTRL, lv.ctrl if lv else None),
+                ("win", LIVE_OUT, lv.win if lv else None), ("edits", LIVE_NEW, lv.new if lv else None)]
+        for i, (name, color, v) in enumerate(bars):
+            x0 = 32 + i * 35
+            x1 = x0 + 22
+            self.create_rectangle(x0, top, x1, bot, outline="#4a5568")
+            if i == 0 and zone:
+                lo, hi, _ = zone
+                self.create_rectangle(x0 + 1, bot - lo * h, x1 - 1, bot - 1, fill=LIVE_DEAD, outline="")
+                for frac, lab in ((lo, "start"), (hi, "end")):
+                    y = bot - frac * h
+                    self.create_line(x0 - 3, y, x1 + 3, y, fill="#6b7a90", dash=(3, 3))
+                    self.create_text(x0 - 5, y, text=lab, anchor="e", fill=LIVE_TEXT, font=("Segoe UI", 6))
+            if v is not None:
+                fill = color if i or lv.how == "ble" else "#7d8594"  # estimated raw drawn dimmer
+                self.create_rectangle(x0 + 1, bot - v * h, x1 - 1, bot - 1, fill=fill, outline="")
+            label = fmt_raw(lv) if i == 0 and lv else fmt_pct(v)
+            self.create_text((x0 + x1) / 2, bot + 10, text=name, fill=LIVE_TEXT, font=("Segoe UI", 7))
+            self.create_text((x0 + x1) / 2, bot + 23, text=label, fill=color, font=("Consolas", 8))
+        if lv is None:
+            self.create_text(self.W / 2, top + h / 2, text="no input", fill=LIVE_TEXT, font=("Segoe UI", 8))
+
+
+class PadBar(ttk.Frame):
+    """Input sources, shown at the top of the Joystick and Trigger tabs."""
+
+    def __init__(self, parent, app: "App"):
+        super().__init__(parent)
+        poller = app.pad
+        ttk.Checkbutton(self, text="BLE input (exact raw)", variable=app.ble_var,
+                        command=app.toggle_stream).pack(side="left")
+        ttk.Label(self, text="heartbeat").pack(side="left", padx=(8, 2))
+        hb = ttk.Combobox(self, textvariable=app.hb_var, values=list(ks.HEARTBEATS), state="readonly", width=24)
+        hb.pack(side="left")
+        hb.bind("<<ComboboxSelected>>", lambda _e: app.set_heartbeat())
+        ttk.Separator(self, orient="vertical").pack(side="left", fill="y", padx=8)
+        ttk.Label(self, text="Windows gamepad").pack(side="left")
+        self.box = ttk.Combobox(self, textvariable=poller.choice, state="readonly", width=9)
+        self.box.pack(side="left", padx=4)
+        ttk.Button(self, text="Buzz", width=6, command=poller.buzz).pack(side="left", padx=2)
+        self.msg = ttk.Label(self, text="", wraplength=560, justify="left")
+        self.msg.pack(side="left", padx=8)
+
+    def refresh(self, slots: list[int], cur: int | None):
+        self.box.configure(values=[f"Slot {i + 1}" for i in slots])
+        if not gamepad.available:
+            text, color = "XInput is not available on this PC.", "gray"
+        elif not slots:
+            text, color = "No Windows gamepad found (pair the EvoFox; it shows up as Xbox Wireless Controller).", "gray"
+        elif len(slots) > 1:
+            text, color = (f"⚠ Detected multiple gamepads. Using slot {cur + 1}, which may not be the EvoFox: "
+                           "press Buzz to check, or connect only the EvoFox while tuning."), "#c0392b"
+        else:
+            text, color = f"Reading slot {cur + 1}.", "gray"
+        self.msg.configure(text=text, foreground=color)
+
+
+class PadPoller:
+    """Polls XInput (and picks up the latest BLE reports) while the Joystick or Trigger tab is showing."""
+    TICK_MS, SCAN_EVERY = 30, 33  # ~33 fps; look for pads coming and going about once a second
+
+    def __init__(self, app: "App"):
+        self.app = app
+        self.choice = tk.StringVar()
+        self.slots: list[int] = []
+        self.bars: list[PadBar] = []
+        self.n = 0
+        app.root.after(self.TICK_MS, self.tick)
+
+    def slot(self) -> int | None:
+        v = self.choice.get()
+        return int(v.split()[-1]) - 1 if v else None
+
+    def scan(self):
+        slots = gamepad.connected()
+        if slots != self.slots or self.slot() not in slots:
+            self.slots = slots
+            if self.slot() not in slots:
+                self.choice.set(f"Slot {slots[0] + 1}" if slots else "")
+        for b in self.bars:
+            b.refresh(self.slots, self.slot())
+
+    def tick(self):
+        try:
+            tab = self.app.root.nametowidget(self.app.notebook.select())
+        except (KeyError, tk.TclError):
+            tab = None
+        if hasattr(tab, "on_pad"):
+            if self.n % self.SCAN_EVERY == 0:
+                self.scan()
+            self.n += 1
+            s = self.slot()
+            dev = self.app.device
+            streaming = bool(dev and dev.connected and dev.streaming)
+            if self.app.ble_var.get() and not (dev and dev.connected):
+                self.app.ble_var.set(False)  # the connection dropped
+            ble = dict(dev.live) if streaming else None
+            tab.on_pad(gamepad.read(s) if s is not None else None, ble)
+        else:
+            self.n = 0  # rescan straight away when one of the live tabs is opened
+        self.app.root.after(self.TICK_MS, self.tick)
+
+    def buzz(self):
+        s = self.slot()
+        if s is None:
+            return
+        gamepad.rumble(s, 0.6)
+        self.app.root.after(400, lambda: gamepad.rumble(s, 0))
+
+
+class StickFrame(ttk.LabelFrame):
+    """Shared widgets for one stick or trigger: range, curve, live view."""
+
+    def __init__(self, parent, title, lo_label, hi_label, maxval, live_cls=LiveStick):
         super().__init__(parent, text=title)
         self.lo, self.hi = tk.StringVar(), tk.StringVar()
         self.maxval = maxval
@@ -205,7 +464,10 @@ class StickFrame(ttk.LabelFrame):
         self.curve = [tk.StringVar() for _ in range(4)]
         ttk.Label(self, text="Sensitivity curve (drag the points)").grid(
             row=10, column=0, columnspan=2, sticky="w", **PAD)
-        CurveCanvas(self, self.curve).grid(row=11, column=0, columnspan=2, **PAD)
+        self.curve_canvas = CurveCanvas(self, self.curve)
+        self.curve_canvas.grid(row=11, column=0, columnspan=2, **PAD)
+        self.live = live_cls(self)
+        self.live.grid(row=10, column=2, rowspan=4, sticky="n", **PAD)
         cf = ttk.Frame(self)
         cf.grid(row=12, column=0, columnspan=2, sticky="w", **PAD)
         for i, v in enumerate(self.curve):
@@ -244,9 +506,27 @@ class StickFrame(ttk.LabelFrame):
     def get_curve(self, name):
         return [ival(v, 0, 255, f"{name} curve") for v in self.curve]
 
+    def shape(self) -> Shape | None:
+        """The settings on screen as fractions (both screens use 0..100), or None if not valid."""
+        try:
+            lo, hi = float(self.lo.get()) / 100, float(self.hi.get()) / 100
+            c = [max(0, min(255, int(float(v.get())))) for v in self.curve]
+        except (ValueError, tk.TclError):
+            return None
+        return (lo, hi, c) if 0 <= lo < hi <= 1 else None
 
-class JoystickTab(Tab):
+    def show_live(self, lv: Live | None, zone: Shape | None, *xy):
+        self.live.show(*xy, lv, zone)
+        self.curve_canvas.set_marker(lv.marker if lv else None)
+
+
+class JoystickTab(LiveTab):
     title = "Joystick"
+    note = ("Live view: hollow ring = physical stick (exact with BLE input on, else estimated by undoing the "
+            "applied settings), violet = controller output (BLE), teal = what Windows gets, orange = what the values "
+            "on screen would send (worked out from the raw position; the firmware's exact math is unknown, so this "
+            "assumes a round deadzone and straight lines between curve points). "
+            "With Exchange on, the left Windows view shows the right stick.")
 
     def __init__(self, app):
         super().__init__(app)
@@ -270,6 +550,17 @@ class JoystickTab(Tab):
             f.lo.set(st.inner), f.hi.set(st.outer), f.set_curve(st.curve)
             f.xr.set(st.x_reverse), f.yr.set(st.y_reverse)
         self.exchange.set(any(st.exchange for st in sticks))
+        self.applied = [(st.inner / 100, st.outer / 100, list(st.curve)) for st in sticks]
+
+    def on_pad(self, pad, ble):
+        mag = lambda v: None if v is None else min(1.0, math.hypot(*v))
+        for i, (f, ap) in enumerate(zip(self.frames, self.applied)):
+            win = None if pad is None else ((pad.lx, pad.ly) if i == 0 else (pad.rx, pad.ry))
+            rec = (ble or {}).get(0x12 + i)
+            raw = ks.stick_xy(rec["raw"]) if rec else None
+            ctrl = ks.stick_xy(rec["fw"]) if rec else None
+            ui = f.shape()
+            f.show_live(live_calc(mag(win), mag(ctrl), mag(raw), ap, ui), ui or ap, win, raw, ctrl)
 
     def packets(self):
         sticks = []
@@ -281,12 +572,16 @@ class JoystickTab(Tab):
         return [kl.build_multi(ks.OP_JOYSTICK, ks.sticks_payload(sticks), 0, self.app.device.hdr)]
 
 
-class TriggerTab(Tab):
+class TriggerTab(LiveTab):
     title = "Trigger"
+    note = ("Live view: raw = physical pull (exact with BLE input on, else estimated), ctrl = controller output "
+            "(BLE), win = what Windows gets, edits = what the values on screen would give for that raw pull "
+            "(assumes straight lines between curve points). With Exchange on, pulling L2 moves the R2 win bar.")
 
     def __init__(self, app):
         super().__init__(app)
-        self.frames = [StickFrame(self.body, n, "Start", "End", 100) for n in ("Left trigger (L2)", "Right trigger (R2)")]
+        self.frames = [StickFrame(self.body, n, "Start", "End", 100, LiveTrigger)
+                       for n in ("Left trigger (L2)", "Right trigger (R2)")]
         for i, f in enumerate(self.frames):
             f.grid(row=0, column=i * 2, sticky="n", padx=8)
         self.exchange = tk.BooleanVar()
@@ -302,6 +597,15 @@ class TriggerTab(Tab):
         for f, t in zip(self.frames, self.orig):
             f.lo.set((t.start + 1) // 2), f.hi.set((t.end + 1) // 2), f.set_curve(t.curve)
         self.exchange.set(any(t.exchange for t in self.orig))
+        self.applied = [(t.start / 200, t.end / 200, list(t.curve)) for t in self.orig]
+
+    def on_pad(self, pad, ble):
+        for i, (f, ap) in enumerate(zip(self.frames, self.applied)):
+            win = None if pad is None else (pad.lt, pad.rt)[i]
+            rec = (ble or {}).get(7 + i)
+            ui = f.shape()
+            f.show_live(live_calc(win, rec["fw"] / 255 if rec else None, rec["raw"] / 255 if rec else None, ap, ui),
+                        ui or ap)
 
     def packets(self):
         out = []
@@ -658,7 +962,7 @@ class App:
     def __init__(self) -> None:
         self.root = tk.Tk()
         self.root.title("KeyLinker for PC: EvoFox One X")
-        self.root.geometry("1040x940")
+        self.root.geometry("1120x960")
         self.runner = AsyncRunner()
         self.ui_queue: queue.Queue = queue.Queue()
         self.device: Device | None = None
@@ -681,9 +985,14 @@ class App:
         pane = ttk.PanedWindow(self.root, orient="vertical")
         pane.pack(fill="both", expand=True, padx=8, pady=4)
         self.notebook = ttk.Notebook(pane)
+        self.pad = PadPoller(self)
+        self.ble_var = tk.BooleanVar(value=False)
+        self.hb_var = tk.StringVar(value=next(iter(ks.HEARTBEATS)))
+        self.stream_confirmed = False
         self.tabs = [cls(self) for cls in (ChangeKeyTab, JoystickTab, TriggerTab, MotorTab, TurboTab, MacroTab, OtherTab)]
         for t in self.tabs:
             self.notebook.add(t, text=t.title)
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self.sync_stream())
         pane.add(self.notebook, weight=4)
         logf = ttk.Frame(pane)
         self.logbox = tk.Text(logf, height=9, font=("Consolas", 9), state="disabled", wrap="none")
@@ -765,7 +1074,76 @@ class App:
             self.show_state(s)
         self.run(go(), done, "Connecting and reading")
 
+    def set_heartbeat(self):
+        if self.device:
+            self.device.heartbeat = self.hb_var.get()
+            self.log(f"Heartbeat: {self.hb_var.get()}")
+
+    def toggle_stream(self):
+        want = self.ble_var.get()
+        if not (self.device and self.device.connected):
+            self.ble_var.set(False)
+            messagebox.showinfo("Not connected", "Connect over BLE first.")
+            return
+        if self.busy:
+            self.ble_var.set(not want)
+            messagebox.showinfo("Busy", "Wait for the current operation to finish.")
+            return
+        self.device.heartbeat = self.hb_var.get()
+        pk = self.device.stream_packet(want)
+        if want and not self.stream_confirmed:
+            if not messagebox.askokcancel("Start live input", (
+                    f"Send this packet?\n\n{pk.hex(' ')}\n\n"
+                    "Opcode 0x1B [02 df ab]: the KeyLinker app's Button Test screen sends it to get live "
+                    "stick/trigger reports (opcode 0x1F). Then, like the app, a heartbeat (opcode 0x1D) every "
+                    "750 ms, in the form picked next to the checkbox. The choices are the forms the app sends: "
+                    + ", ".join(k for k in ks.HEARTBEATS if k != "None") + ". None of these changes a setting. "
+                    "Unticking, leaving the Joystick/Trigger tabs or disconnecting sends 0x1C [02 df ab] to stop; "
+                    "coming back to these tabs with the box ticked starts it again without asking.")):
+                self.ble_var.set(False)
+                return
+            self.stream_confirmed = True
+        self.start_stop_stream(want, pk)
+
+    def on_live_tab(self) -> bool:
+        try:
+            return hasattr(self.root.nametowidget(self.notebook.select()), "on_pad")
+        except (KeyError, tk.TclError):
+            return False
+
+    def start_stop_stream(self, on: bool, pk: bytes | None = None, why: str = ""):
+        dev = self.device
+
+        async def go():
+            try:
+                return await dev.stream(on, pk)
+            except Exception:
+                if on:
+                    self.ui_queue.put(lambda: self.ble_var.set(False))  # don't keep retrying a failed start
+                raise
+
+        def done(_r):
+            self.status.set(f"Connected to {dev.address}   live input {'on' if dev.streaming else 'off'}{why}")
+        if why:
+            self.log(f"Live input {'resumed' if on else 'paused'}{why}")
+        self.run(go(), done, "Starting live input" if on else "Stopping live input")
+
+    def sync_stream(self):
+        """Stream only while the box is ticked and the Joystick or Trigger tab is showing, to save the
+        controller's battery. Coming back restarts it without asking again (it was confirmed once)."""
+        dev = self.device
+        if not (dev and dev.connected):
+            return
+        want = self.ble_var.get() and self.on_live_tab()
+        if want == dev.streaming:
+            return
+        if self.busy:
+            self.root.after(300, self.sync_stream)  # try again when the current operation is done
+            return
+        self.start_stop_stream(want, why=" (back on the Joystick/Trigger tabs)" if want else " (left the Joystick/Trigger tabs)")
+
     def set_disconnected(self):
+        self.ble_var.set(False)
         self.connect_btn.config(text="Connect")
         self.status.set("Not connected")
 
