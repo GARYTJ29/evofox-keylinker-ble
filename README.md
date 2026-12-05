@@ -10,6 +10,8 @@ The controller is configured through the KeyLinker protocol. This project reimpl
 .venv\Scripts\python.exe keylinker_app.py
 ```
 
+Or double-click `KeyLinker.bat`, which starts the GUI without a console window. For a desktop shortcut, right-click it and choose Send to > Desktop (create shortcut).
+
 Has the KeyLinker app's screens (Change Key, Joystick, Trigger, Motor, Turbo, Macro, Other) plus Factory reset. Connecting reads everything and saves a backup in `states/`. Apply shows the exact packets and writes only after you confirm. Macros can be saved and loaded as JSON presets. Sample presets for a few games are in `macros/`. Joystick and trigger curves are drawn as a plot with draggable points.
 
 ## Setup
